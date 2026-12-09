@@ -1,35 +1,9 @@
 # marvelous-designer-mcp
 
-A [Model Context Protocol](https://modelcontextprotocol.io/) server that lets an
-LLM (e.g. Claude) drive **Marvelous Designer** (and CLO, which shares the same
-Python API) by running code inside MD's embedded Python interpreter.
-
-It does **not** need the C++ SDK, a plugin build, or a CLO-SET API key — just MD's
-built-in Python Editor.
-
-## How it works
-
-```
-LLM  ──MCP(stdio)──▶  MCP server (this repo, FastMCP)
-                          │  JSON-per-line over TCP 127.0.0.1:7421
-                          ▼
-                      md_listener.py  (you paste it into MD's Python Editor)
-                          │  exec() in MD's interpreter
-                          ▼
-                      MD Python API:  import_api / export_api / fabric_api /
-                                      pattern_api / utility_api / ...
-```
-
-MD's embedded Python (3.11) does **not** schedule background threads, so the
-listener is a plain blocking accept loop that runs on MD's GUI thread. **While the
-listener is running, MD's window is unresponsive** — that's expected. Stop it with
-the `shutdown_listener` tool (or by closing MD).
-
-## Requirements
-
-- Marvelous Designer 2026 (or CLO 2026) — `Plugins ▸ Python Editor` must be available
-- Python 3.10+ and [`uv`](https://docs.astral.sh/uv/) on the machine running the MCP server
-- The MCP server and MD run on the **same machine** (the listener binds `127.0.0.1`)
+An MCP server (FastMCP, stdio) that drives Marvelous Designer 2026 (or CLO 2026, same Python API) by running code in
+MD's embedded Python 3.11. No C++ SDK or API key. Bridge: JSON per line over TCP `127.0.0.1:7421` to a listener
+inside MD, which `exec()`s against `import_api`, `export_api`, `fabric_api`, `pattern_api`, `utility_api` and the rest.
+Same machine only.
 
 ## Setup
 
@@ -37,160 +11,54 @@ the `shutdown_listener` tool (or by closing MD).
 git clone https://github.com/ysk424/marvelous-designer-mcp.git
 cd marvelous-designer-mcp
 uv sync
+uv run python -m marvelous_designer_mcp   # the server; or let the MCP client start it
 ```
 
-## Running
+Client config: `"marvelous-designer": {"command": "uv", "args": ["run", "--directory", "<repo>", "python", "-m",
+"marvelous_designer_mcp"]}`.
 
-### 1. Start the listener inside Marvelous Designer
+## Listeners inside MD
 
-`scripts/md_start_listener.py` starts a blocking socket listener on
-`127.0.0.1:7421`. **MD's GUI freezes while it runs — that's the ready state.**
-Stop it later with the `shutdown_listener` tool (or by closing MD). See
-[Why does MD freeze?](#why-does-md-freeze-while-the-listener-runs) below.
+**Pump (`md_addon/md_pump.py`, use this):** never blocks MD. A message-only window gets a `WM_TIMER` from MD's own
+event loop every 30 ms; each tick answers waiting requests and runs at most one queued job.
 
-**Option C — auto-register (one shot, recommended).** Run
+- Starts at launch with no click: `python scripts/install_autostart.py` adds
+  `Configuration/python311/Lib/site-packages/md_mcp_autostart.pth` to MD's Python. It acts only when MD starts with
+  `MD_MCP_AUTOSTART=1` and `MD_MCP_ADDON=<repo>/md_addon`. Log `%USERPROFILE%\md_mcp\pump.log` (`MD_MCP_LOGDIR`).
+- Jobs: `job_submit` (script path or code, `env`, `args`) returns at once; `job_status`, `job_list`, `job_cancel`.
+- Dialogs: a dialog's event loop still fires the timer, so during a call or job a new dialog is saved as a BMP to
+  `<logdir>/dialogs/`, logged, and closed after `MD_MCP_DIALOG_GRACE` s (3) by `WM_CLOSE`, then Esc, then Enter.
+  `MD_MCP_DIALOGS=report` only reports. Nested ticks answer `ping`, `status`, `dialogs`, `dismiss_dialogs`, `job_*`,
+  `quit`.
+- Typed operations (`md_addon/md_ops.py`, MCP tools of the same names): `import_avatar_fbx`, `import_avatar_alembic`,
+  `pose_frame`, `import_garment` (uses the .zpac inside a .zprj so the avatar's animation survives), `open_project`,
+  `record_animation`, `export_alembic`, `export_obj`, `new_project`. `quit` ends MD with no save prompt.
+- Pure Python that never lets MD pump messages holds the thread; requests wait in the backlog, so give clients a
+  timeout longer than the call.
 
-```powershell
-uv run python scripts/install_md_plugin.py
-```
-
-once. It writes the launcher into MD's `pluginSettings.json`, so on the next MD
-launch `Plugins ▸ Plug-in ▸ md_start_listener` is there waiting to be clicked.
-
-**Option B — register manually.** `Plugins ▸ Plug-in Manager ▸ +ADD`, pick
-`scripts/md_start_listener.py`. Same outcome as Option C, just hand-driven.
-
-**Option A — paste into the Python Editor.** Open `Plugins ▸ Python Editor`, paste
-**the whole contents of `scripts/md_start_listener.py`**, run it. (Paste it in
-one go from a text editor — pasting line by line can mangle indentation.) Good
-for development; the editor's console shows prints.
-
-Either way, status and errors are appended to `~\md_mcp_listener.log` (handy in
-plugin mode, where stdout may not be visible).
-
-### 2. Start the MCP server
-
-```powershell
-uv run python -m marvelous_designer_mcp
-```
-
-Or let Claude Desktop launch it (below).
-
-### 3. Claude Desktop config
-
-Add to `claude_desktop_config.json`
-(`%APPDATA%\Claude\claude_desktop_config.json` on Windows):
-
-```json
-{
-  "mcpServers": {
-    "marvelous-designer": {
-      "command": "uv",
-      "args": [
-        "run",
-        "--directory",
-        "C:\\Users\\you\\git\\marvelous-designer-mcp",
-        "python",
-        "-m",
-        "marvelous_designer_mcp"
-      ]
-    }
-  }
-}
-```
-
-Restart Claude Desktop. The MD listener must already be running (step 1) for the
-tools to work.
+**Blocking listener (`md_addon/md_listener.py`, upstream):** a plain accept loop on MD's GUI thread, because MD's
+Python never runs background threads (they report alive but never execute). MD's window freezes while it runs; API
+calls still work. Start it with `uv run python scripts/install_md_plugin.py` (adds `Plugins ▸ Plug-in ▸
+md_start_listener` on next launch), or add `scripts/md_start_listener.py` via `Plug-in Manager ▸ +ADD`, or paste
+that whole file into `Plugins ▸ Python Editor` in one go. Log `~\md_mcp_listener.log`. Stop with `shutdown_listener`.
+Any call that opens a modal dialog hangs it until MD is closed.
 
 ## Tools
 
-| Tool | What it does |
-|---|---|
-| `ping` | Check the listener is reachable. |
-| `execute_python(code)` | Run arbitrary Python in MD's interpreter. `import` the `*_api` modules; bind your return value to a name called `result`. Returns `{stdout, stderr, result, error}`. |
-| `shutdown_listener()` | Stop the listener loop and release the MD GUI. |
-| `scene_info()` | Project name/path, MD version, pattern & fabric counts. |
-| `list_patterns()` | Pattern pieces: index, name, assigned fabric index. |
-| `list_fabrics()` | Fabrics: index, name (+ fabric-style list). |
-| `assign_fabric(fabric_index, pattern_index, face=2)` | `fabric_api.AssignFabricToPattern`. |
-| `import_project(path)` | Open a `.zprj` / `.zpac` / `.obj` / `.fbx` / ... by absolute path (`import_api.ImportFile`). |
-| `export_project(path)` | Save the scene as a `.zprj` (`export_api.ExportZPrjW`). |
-| `simulate(steps=1)` | `utility_api.Simulate(int)`. |
-| `md_api(module, contains="")` | List a module's functions; substring-filtered. Discover signatures by calling a function with wrong args and reading the `TypeError`. |
+- `ping`; `shutdown_listener()`.
+- `execute_python(code)`: run code in MD; `import` the `*_api` modules (not globals) and bind output to `result`.
+  Returns `{stdout, stderr, result, error}`.
+- `scene_info()`, `list_patterns()`, `list_fabrics()`.
+- `assign_fabric(fabric_index, pattern_index, face=2)`, `import_project(path)` (absolute path), `export_project(path)`
+  (`.zprj`), `simulate(steps=1)`.
+- `md_api(module, contains="")`: list a module's functions. The API is pybind11: find a signature by calling with
+  wrong args and reading the `TypeError`.
+- Pump only: the job, dialog and typed-operation tools above.
 
-Anything not covered by a wrapper: use `execute_python` directly.
+## Config
 
-## No-click, non-freezing listener (md_pump, studio fork)
+`MD_MCP_HOST` (`127.0.0.1`), `MD_MCP_PORT` (`7421`), `MD_MCP_TIMEOUT` (`120` s; raise it for big `.zprj` exports,
+simulation or renders). The blocking listener's host and port are constants in `md_addon/md_listener.py`; keep them
+in sync.
 
-`md_addon/md_pump.py` is a second listener that never blocks MD. A message-only window gets a `WM_TIMER` from MD's
-own event loop every 30 ms; each tick answers waiting requests (`select` with no wait) and runs at most one queued
-job. MD's GUI stays alive between calls.
-
-- **Starts at launch, no click.** `python scripts/install_autostart.py` puts one `.pth` line in MD's Python
-  (`Configuration/python311/Lib/site-packages/md_mcp_autostart.pth`). It does nothing unless MD starts with
-  `MD_MCP_AUTOSTART=1` and `MD_MCP_ADDON=<this repo>/md_addon`, so a normal MD launch is untouched. Log:
-  `%USERPROFILE%\md_mcp\pump.log` (`MD_MCP_LOGDIR`).
-- **Job queue.** `job_submit` (a script path or code, plus `env` and `args`) returns at once; `job_status` gives the
-  state, result, error, output tail and elapsed time. `job_list`, `job_cancel`.
-- **Modal dialogs.** A dialog's own event loop keeps dispatching our timer, so a nested tick sees it. During a call
-  or job, a new dialog is captured to a BMP (`<logdir>/dialogs/`), logged, and closed after `MD_MCP_DIALOG_GRACE`
-  seconds (3): `WM_CLOSE`, then Esc, then Enter, one step per grace. `MD_MCP_DIALOGS=report` only reports.
-  Nested ticks also answer the safe methods (`ping`, `status`, `dialogs`, `dismiss_dialogs`, `job_*`, `quit`).
-- **Typed operations** (`md_addon/md_ops.py`, MCP tools of the same names): `import_avatar_fbx`,
-  `import_avatar_alembic`, `pose_frame`, `import_garment` (uses the .zpac inside a .zprj, so the avatar's animation
-  survives), `open_project`, `record_animation`, `export_alembic`, `export_obj`, `new_project`.
-- `quit` ends MD at once with no save prompt.
-
-Pure Python work that never lets MD pump messages still holds the thread; requests wait in the socket backlog until
-it ends, so give clients a timeout longer than the call.
-
-## Why does MD freeze while the listener runs?
-
-MD's embedded Python (3.11) doesn't give CPU to background threads — a daemon
-thread spawned from a script is `is_alive() == True` but never actually
-executes. So the socket server has to run on whatever thread the Python Editor
-uses, which is MD's GUI thread. Empirically (verified live), API calls work
-fine while the GUI is frozen because they are synchronous main-thread calls;
-the GUI just doesn't repaint or accept input until the listener returns.
-
-The "right" fix is a C++ plugin (Qt-based, worker thread + queued connection
-back to the main thread). We built and tested that for CLO 3D's plugin model
-in `cpp_plugin/` — but **MD's loader scans only `.py` files** and ignores
-`.dll`s entirely (verified with a zero-dep probe DLL). The C++ code is kept
-for CLO 3D and for the day MD adds a `.dll` loader; see `cpp_plugin/README.md`.
-
-## Caveats
-
-- **MD freezes while the listener runs.** Use `shutdown_listener` when you want the
-  GUI back. For an LLM-driven workflow this is usually fine — Claude does the work.
-- **Modal-dialog deadlock.** Any API call that pops a modal dialog (unsaved-changes
-  prompt, error popup, file picker) hangs the listener forever, because MD's GUI
-  thread is stuck in our loop. Recovery: close MD. The wrappers pick dialog-free
-  call variants where possible.
-- **Heavy ops are slow.** Exporting a large `.zprj` (e.g. with an embedded Alembic
-  animation), simulation and rendering can take a long time; the bridge timeout
-  defaults to 120s — raise `MD_MCP_TIMEOUT` (seconds) for very long renders.
-- **localhost only.** The listener binds `127.0.0.1`; it is not exposed to the network.
-- Generated MD code must `import` the `*_api` module(s) it uses (they are not
-  globals) and bind output to `result`. The API is pybind11-based.
-
-## Config (environment variables)
-
-| Var | Default | Meaning |
-|---|---|---|
-| `MD_MCP_HOST` | `127.0.0.1` | listener host the bridge connects to |
-| `MD_MCP_PORT` | `7421` | listener port |
-| `MD_MCP_TIMEOUT` | `120.0` | bridge socket timeout, seconds |
-
-(The listener side's host/port are constants in `md_addon/md_listener.py` — keep
-them in sync if you change the defaults.)
-
-## Uninstall
-
-There's nothing installed inside MD — just stop the listener (`shutdown_listener`
-or close MD) and remove the Claude Desktop config entry. Delete the repo to remove
-the rest.
-
-## License
-
-MIT — see `LICENSE`.
+The C++ plugin route doesn't load in MD: `cpp_plugin/README.md`. MIT licence.

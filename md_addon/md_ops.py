@@ -4,7 +4,7 @@ Each function returns a JSON-able dict. Option structs (ImportExportOption, Impo
 in the ApiTypes module; `opts` overrides their fields by name and refuses a field that doesn't exist, listing the real
 ones, so a typo never silently does nothing.
 
-Found the hard way (studio COO-580 / the October lab, MD 2026.0):
+Found the hard way (the cloth lab, MD 2026.0):
   * ImportFBX reads a Blender FBX in cm as mm at scale 1.0: pass scale 10 for a cm FBX.
   * ImportFBX's animation flags are all off by default: bCreateAvatarJointAnimation=True to get the joint animation.
   * After ImportFBX the avatar is in the wrong pose until Simulate runs: pose_frame() sets the frame and Simulate(1).
